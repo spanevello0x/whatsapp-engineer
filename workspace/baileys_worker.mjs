@@ -9,6 +9,7 @@ import QRCode from 'qrcode';
 import {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   makeWASocket,
   useMultiFileAuthState,
@@ -336,7 +337,7 @@ function startAdminServer() {
       if (req.method === 'GET' && url.pathname === '/admin/status') {
         return jsonResponse(res, 200, {
           ok: true,
-          state: sock?.user ? 'open' : 'not-open',
+          state: socketOpen && sock?.user ? 'open' : 'not-open',
           user: sock?.user || null,
           writes_enabled: ADMIN_ALLOW_WRITES
         });
@@ -366,6 +367,7 @@ function startAdminServer() {
 }
 
 let sock;
+let socketOpen = false;
 let adminServer;
 let signalsRegistered = false;
 
@@ -376,10 +378,28 @@ function registerSignalHandlers() {
   process.on('SIGINT', () => { writeStatus({ state: 'stopping' }); try { adminServer?.close?.(); } catch {} try { sock?.end?.(); } catch {} process.exit(0); });
 }
 
+let lastLiveVersion;
+
+async function resolveWebVersion() {
+  try {
+    const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) });
+    if (live.isLatest && Array.isArray(live.version)) {
+      lastLiveVersion = live.version;
+      return lastLiveVersion;
+    }
+  } catch {
+    // Keep the last live revision when the public lookup is temporarily unavailable.
+  }
+  if (lastLiveVersion) return lastLiveVersion;
+  const fallback = await fetchLatestBaileysVersion({ signal: AbortSignal.timeout(10_000) });
+  return fallback.version;
+}
+
 async function main() {
+  socketOpen = false;
   writeStatus({ state: 'starting' });
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await resolveWebVersion();
   const logger = P({ level: LOG_LEVEL });
   sock = makeWASocket({
     version,
@@ -399,10 +419,12 @@ async function main() {
       console.log(JSON.stringify({ event: 'qr', qr_path: QR_PATH }));
     }
     if (connection === 'open') {
+      socketOpen = true;
       writeStatus({ state: 'open', connection, user: sock.user });
       console.log(JSON.stringify({ event: 'open', user: sock.user }));
     }
     if (connection === 'close') {
+      socketOpen = false;
       const status = lastDisconnect?.error?.output?.statusCode;
       writeStatus({ state: 'close', connection, status, logged_out: status === DisconnectReason.loggedOut });
       console.log(JSON.stringify({ event: 'close', status }));
